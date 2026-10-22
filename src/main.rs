@@ -25,6 +25,13 @@ struct Message {
     content: String,
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+struct Memory {
+    content: String,
+}
+
+const MEMORY_PATH: &str = "E:\\dracarys\\memory\\memories.json";
+
 #[derive(Deserialize)]
 struct ChatResponse {
     choices: Vec<Choice>,
@@ -34,7 +41,18 @@ struct ChatResponse {
 struct Choice {
     message: Message,
 }
+fn load_memories() -> Vec<Memory> {
+    match fs::read_to_string(MEMORY_PATH) {
+        Ok(data) => serde_json::from_str(&data).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
 
+fn save_memories(memories: &[Memory]) -> Result<(), Box<dyn std::error::Error>> {
+    let data = serde_json::to_string_pretty(memories)?;
+    fs::write(MEMORY_PATH, data)?;
+    Ok(())
+}
 
 
 #[tokio::main]
@@ -54,6 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
 
     let client = Client::new();
+    let mut memories = load_memories();
 
     let health = client
         .get(format!("{SERVER_URL}/health"))
@@ -102,27 +121,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
 
-        if input.eq_ignore_ascii_case("/memory") {
-    let saved = memory::load();
-
-    if saved.is_empty() {
-        println!();
-        println!("Dracarys > No saved memories.");
-        println!();
+if input == "/memory" {
+    if memories.is_empty() {
+        println!("Dracarys > I don't have any saved memories yet.");
     } else {
-        println!();
-        println!("Dracarys memory:");
+        println!("Dracarys > Here's what I remember:");
 
-        for message in &saved {
-            println!("{} > {}", message.role, message.content);
+        for (i, memory) in memories.iter().enumerate() {
+            println!("  {}. {}", i + 1, memory.content);
         }
-
-        println!();
     }
 
     continue;
 }
-
 if input.eq_ignore_ascii_case("/forget") {
     memory::clear()?;
     history.retain(|message| message.role == "system");
