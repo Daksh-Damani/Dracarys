@@ -94,6 +94,12 @@ impl Workspace {
         fs::write(self.0.join("memory/conversation.json"), text).unwrap();
     }
 
+    fn write_file(&self, name: &str, text: &str) {
+        let path = self.0.join("workspace").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
     fn conversation(&self) -> Vec<Value> {
         let text = fs::read_to_string(self.0.join("memory/conversation.json")).unwrap();
         serde_json::from_str(&text).unwrap()
@@ -352,4 +358,181 @@ fn a_failed_save_is_not_reported_as_success() {
         out.stderr
     );
     assert!(!out.stdout.contains("I'll remember that"), "{}", out.stdout);
+}
+
+/// A reply in which the model asks for tools, given as `(name, arguments)`.
+fn tool_calls(calls: &[(&str, Value)]) -> (u16, String) {
+    let calls: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, arguments))| {
+            json!({
+                "id": format!("call-{i}"),
+                "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()}
+            })
+        })
+        .collect();
+    let message = json!({"role": "assistant", "content": null, "tool_calls": calls});
+    let reply = json!({"choices": [{"finish_reason": "tool_calls", "message": message}]});
+    (200, reply.to_string())
+}
+
+/// Lets the model call one tool and returns the result it was given.
+fn tool_result(ws: &Workspace, name: &str, arguments: Value) -> String {
+    let server = MockServer::start(vec![tool_calls(&[(name, arguments)])]);
+    let out = ws.run(&server.url, "go\n/exit\n");
+    assert!(out.success, "{}", out.stderr);
+    let messages = server.messages(1);
+    let last = messages.last().unwrap();
+    assert_eq!(last["role"], "tool");
+    last["content"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn tool_results_go_back_to_the_model_but_not_into_the_saved_conversation() {
+    let ws = Workspace::new();
+    ws.write_file("a.txt", "alpha");
+    ws.write_file("b.txt", "beta");
+    let server = MockServer::start(vec![
+        tool_calls(&[
+            ("read_file", json!({"path": "a.txt"})),
+            ("read_file", json!({"path": "b.txt"})),
+        ]),
+        (200, answer("done")),
+    ]);
+    let out = ws.run(&server.url, "read both\n/exit\n");
+
+    let messages = server.messages(1);
+    let [.., request, first, second] = messages.as_slice() else {
+        panic!("too few messages");
+    };
+    assert_eq!(request["tool_calls"][1]["id"], "call-1");
+    assert_eq!(first["tool_call_id"], "call-0");
+    assert_eq!(first["content"], "alpha");
+    assert_eq!(second["tool_call_id"], "call-1");
+    assert_eq!(second["content"], "beta");
+    assert!(out.stdout.contains("read_file"), "{}", out.stdout);
+    assert_eq!(contents(&ws.conversation()), ["read both", "done"]);
+}
+
+#[test]
+fn tools_are_offered_to_the_model_and_listed_for_the_user() {
+    let (server, ws) = (MockServer::start(vec![]), Workspace::new());
+    let out = ws.run(&server.url, "/tools\nhello\n/exit\n");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    for name in ["current_time", "system_info", "list_files", "read_file"] {
+        assert!(out.stdout.contains(name), "{}", out.stdout);
+        let offered = requests[0]["tools"].as_array().unwrap();
+        assert!(offered.iter().any(|t| t["function"]["name"] == name));
+    }
+}
+
+#[test]
+fn files_outside_the_workspace_cannot_be_read_or_listed() {
+    let ws = Workspace::new();
+    ws.write_file("inside.txt", "fine");
+    let absolute = ws.0.join("config/system.txt");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&absolute, ws.0.join("workspace/link.txt")).unwrap();
+
+    for path in [
+        "../config/system.txt",
+        absolute.to_str().unwrap(),
+        "link.txt",
+    ] {
+        let result = tool_result(&ws, "read_file", json!({"path": path}));
+        assert!(result.starts_with("error:"), "{path}: {result}");
+        assert!(!result.contains("SYSTEM PROMPT"), "{path}: {result}");
+    }
+    let result = tool_result(&ws, "list_files", json!({"path": ".."}));
+    assert!(result.starts_with("error:"), "{result}");
+}
+
+#[test]
+fn files_are_listed_with_folders_marked() {
+    let ws = Workspace::new();
+    ws.write_file("b.txt", "");
+    ws.write_file("notes/a.txt", "");
+    assert_eq!(tool_result(&ws, "list_files", json!({})), "b.txt\nnotes/");
+    let result = tool_result(&ws, "list_files", json!({"path": "notes"}));
+    assert_eq!(result, "notes/a.txt");
+}
+
+#[test]
+fn long_files_are_read_in_parts() {
+    let ws = Workspace::new();
+    ws.write_file("long.txt", &format!("{}END", "é".repeat(5_000)));
+    let first = tool_result(&ws, "read_file", json!({"path": "long.txt"}));
+    assert!(first.chars().count() < 4_200, "{}", first.chars().count());
+    assert!(first.contains("offset 4000"), "{first}");
+    let rest = json!({"path": "long.txt", "offset": 4000});
+    let second = tool_result(&ws, "read_file", rest);
+    assert!(second.ends_with("éEND"), "{second}");
+}
+
+#[test]
+fn binary_files_are_refused() {
+    let ws = Workspace::new();
+    ws.write_file("image.png", "PNG\0data");
+    let result = tool_result(&ws, "read_file", json!({"path": "image.png"}));
+    assert!(result.starts_with("error:"), "{result}");
+}
+
+#[test]
+fn time_and_system_tools_report_this_computer() {
+    let ws = Workspace::new();
+    let year = chrono::Local::now().format("%Y").to_string();
+    assert!(tool_result(&ws, "current_time", json!({})).contains(&year));
+    assert!(tool_result(&ws, "system_info", json!({})).contains(std::env::consts::OS));
+}
+
+#[test]
+fn bad_tool_calls_are_explained_to_the_model() {
+    let ws = Workspace::new();
+    let result = tool_result(&ws, "launch_missiles", json!({}));
+    assert!(result.starts_with("error: unknown tool"), "{result}");
+    let result = tool_result(&ws, "read_file", json!({"file": "a.txt"}));
+    assert!(result.contains("path"), "{result}");
+}
+
+#[test]
+fn a_model_that_keeps_calling_tools_is_made_to_answer() {
+    let call = || tool_calls(&[("current_time", json!({}))]);
+    let server = MockServer::start(vec![call(), call(), call(), call()]);
+    let ws = Workspace::new();
+    ws.run(&server.url, "loop\n/exit\n");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[3].get("tools").is_some());
+    assert!(requests[4].get("tools").is_none());
+    assert_eq!(contents(&ws.conversation()), ["loop", "ok"]);
+}
+
+#[test]
+fn the_reason_given_by_the_server_is_shown() {
+    let error = json!({"error": {"message": "tools param requires --jinja flag"}});
+    let server = MockServer::start(vec![(500, error.to_string())]);
+    let out = Workspace::new().run(&server.url, "hello\n/exit\n");
+    assert!(out.stderr.contains("requires --jinja"), "{}", out.stderr);
+}
+
+#[cfg(unix)]
+#[test]
+fn started_through_a_link_it_uses_the_project_files() {
+    let (server, ws) = (MockServer::start(vec![]), Workspace::new());
+    let program = ws.0.join("target/release/dracarys");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_dracarys"), &program).unwrap();
+
+    // Like /usr/local/bin/dracarys: a link in an unrelated folder.
+    let elsewhere = Workspace::new();
+    fs::remove_dir_all(elsewhere.0.join("config")).unwrap();
+    let link = elsewhere.0.join("dracarys");
+    std::os::unix::fs::symlink(&program, &link).unwrap();
+
+    let out = ws.run_program(&link, &elsewhere.0, &server.url, "hello\n/exit\n");
+    assert!(out.success, "{}", out.stderr);
+    assert_eq!(contents(&ws.conversation()), ["hello", "ok"]);
 }
