@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -46,6 +46,9 @@ impl MockServer {
 
                 let (status, reply) = if request_line.contains("/health") {
                     (200, "{}".to_string())
+                } else if request_line.contains("/v1/models") {
+                    let id = r"E:\models\Test-Model-Q4.gguf";
+                    (200, json!({"data": [{"id": id}]}).to_string())
                 } else {
                     seen.lock()
                         .unwrap()
@@ -98,10 +101,14 @@ impl Workspace {
 
     /// Runs one session with `input` on stdin; panics if it does not end by itself.
     fn run(&self, url: &str, input: &str) -> Output {
+        self.run_program(env!("CARGO_BIN_EXE_dracarys").as_ref(), &self.0, url, input)
+    }
+
+    fn run_program(&self, program: &Path, folder: &Path, url: &str, input: &str) -> Output {
         let out = self.0.join("stdout.txt");
         let err = self.0.join("stderr.txt");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dracarys"))
-            .current_dir(&self.0)
+        let mut child = Command::new(program)
+            .current_dir(folder)
             .env("DRACARYS_SERVER_URL", url)
             .stdin(Stdio::piped())
             .stdout(fs::File::create(&out).unwrap())
@@ -293,4 +300,56 @@ fn repetition_hint_is_not_accumulated_as_extra_system_messages() {
             .unwrap()
             .contains("Avoid repeating")
     );
+}
+
+#[test]
+fn shows_the_model_the_server_has_loaded() {
+    let (server, ws) = (MockServer::start(vec![]), Workspace::new());
+    let out = ws.run(&server.url, "/exit\n");
+    assert!(
+        out.stdout.contains("Model: Test-Model-Q4\n"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn started_from_the_build_folder_it_uses_the_project_files() {
+    let (server, ws) = (MockServer::start(vec![]), Workspace::new());
+    let folder = ws.0.join("target/release");
+    fs::create_dir_all(&folder).unwrap();
+    let program = folder.join(format!("dracarys{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(env!("CARGO_BIN_EXE_dracarys"), &program).unwrap();
+
+    let out = ws.run_program(&program, &folder, &server.url, "hello\n/exit\n");
+    assert!(out.success, "{}", out.stderr);
+    assert_eq!(contents(&ws.conversation()), ["hello", "ok"]);
+}
+
+#[test]
+fn empty_answers_are_reported_and_not_saved() {
+    let thinking_only = json!({"choices": [{
+        "finish_reason": "length",
+        "message": {"role": "assistant", "content": null, "reasoning_content": "hmm"}
+    }]});
+    let server = MockServer::start(vec![(200, thinking_only.to_string()), (200, answer("  "))]);
+    let ws = Workspace::new();
+    let out = ws.run(&server.url, "one\ntwo\nthree\n/exit\n");
+    assert!(out.stderr.contains("ran out of tokens"), "{}", out.stderr);
+    assert!(out.stderr.contains("empty answer"), "{}", out.stderr);
+    assert_eq!(contents(&ws.conversation()), ["three", "ok"]);
+}
+
+#[test]
+fn a_failed_save_is_not_reported_as_success() {
+    let (server, ws) = (MockServer::start(vec![]), Workspace::new());
+    // A folder in place of the temporary file makes saving facts fail.
+    fs::create_dir_all(ws.0.join("memory/memories.json.tmp")).unwrap();
+    let out = ws.run(&server.url, "/remember a fact\n/exit\n");
+    assert!(
+        out.stderr.contains("failed to save memory"),
+        "{}",
+        out.stderr
+    );
+    assert!(!out.stdout.contains("I'll remember that"), "{}", out.stdout);
 }

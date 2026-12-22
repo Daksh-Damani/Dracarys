@@ -31,10 +31,10 @@ git submodule update --init
 
 # Build llama.cpp with CUDA
 
-Open a PowerShell terminal and go to the llama.cpp directory:
+Open a PowerShell terminal in the project folder and go to the llama.cpp directory:
 
 ```powershell
-cd E:\dracarys\runtime\llama.cpp
+cd runtime\llama.cpp
 ```
 
 Create a build directory:
@@ -60,7 +60,7 @@ For development, I'm currently using:
 Qwen3-4B-Q4_K_M.gguf
 ```
 
-Place the model in /models
+Place the model in a `models` folder inside the project folder.
 
 
 You can find compatible GGUF models on Hugging Face:
@@ -75,18 +75,10 @@ Make sure the model is actually a **GGUF language model** compatible with llama.
 
 # Start llama-server
 
-Go to the directory containing `llama-server.exe`.
-
-For example:
+From the project folder, start the server with your model:
 
 ```powershell
-cd runtime\llama-build\bin\Release
-```
-
-Then start the server with your model:
-
-```powershell
-.\llama-server.exe `
+.\runtime\llama.cpp\build\bin\Release\llama-server.exe `
     -m ".\models\Qwen3-4B-Q4_K_M.gguf" `
     -ngl 99 `
     --host 127.0.0.1 `
@@ -137,9 +129,9 @@ You should see something similar to:
 DRACARYS
 Local AI runtime
 Backend: llama.cpp
-Model: Qwen3-4B
 
 Backend: online
+Model: Qwen3-4B-Q4_K_M
 Type /exit to quit.
 
 You >
@@ -152,6 +144,12 @@ You > Hello
 ```
 
 Dracarys should respond using the local model.
+
+If llama-server runs at another address, set it first:
+
+```powershell
+$env:DRACARYS_SERVER_URL = "http://127.0.0.1:9090"
+```
 
 ---
 
@@ -206,8 +204,9 @@ The current stack is roughly:
 ```text
 Rust
   │
-  ├── Dracarys Core
-  ├── Memory
+  ├── Dracarys Core   (src/core)
+  ├── Model backend   (src/llm)
+  ├── Memory          (src/memory.rs)
   ├── Knowledge
   └── Tools
        │
