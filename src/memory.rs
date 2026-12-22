@@ -1,3 +1,4 @@
+use crate::llm::Message;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -6,12 +7,6 @@ use std::path::Path;
 
 const CONVERSATION_FILE: &str = "memory/conversation.json";
 const FACTS_FILE: &str = "memory/memories.json";
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct Message {
-    pub role: String,
-    pub content: String,
-}
 
 /// Something the user explicitly asked to keep with `/remember`.
 #[derive(Serialize, Deserialize, Clone)]
