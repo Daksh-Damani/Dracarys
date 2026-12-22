@@ -1,9 +1,10 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use reqwest::Client;
+use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use super::provider::{DracarysInference, GenerationRequest, Message};
+use super::provider::{DracarysInference, GenerationRequest, Message, ToolCall};
 
 /// Talks to a running llama.cpp `llama-server`.
 pub struct LlamaServer {
@@ -15,6 +16,8 @@ pub struct LlamaServer {
 #[derive(Serialize)]
 struct ChatRequest {
     messages: Vec<Message>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<Value>,
     temperature: f32,
     top_p: f32,
     top_k: i32,
@@ -35,8 +38,9 @@ struct Choice {
 
 #[derive(Deserialize)]
 struct Answer {
-    /// Missing when the model only produced reasoning.
+    /// Missing when the model only produced reasoning or tool calls.
     content: Option<String>,
+    tool_calls: Option<Vec<ToolCall>>,
 }
 
 #[derive(Deserialize)]
@@ -91,11 +95,27 @@ async fn loaded_model(client: &Client, url: &str) -> Result<String> {
     Ok(file.strip_suffix(".gguf").unwrap_or(file).to_string())
 }
 
+/// Turns an error status into an error that includes the server's explanation.
+async fn check(response: Response) -> Result<Response> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+
+    let body: Value = response.json().await.unwrap_or_default();
+    match body["error"]["message"].as_str() {
+        Some(reason) => bail!("the server returned {status}: {reason}"),
+        None => bail!("the server returned {status}"),
+    }
+}
+
 #[async_trait]
 impl DracarysInference for LlamaServer {
-    async fn generate(&self, request: GenerationRequest) -> Result<String> {
+    async fn generate(&self, request: GenerationRequest) -> Result<Message> {
+        let tools_offered = !request.tools.is_empty();
         let body = ChatRequest {
             messages: request.messages,
+            tools: request.tools,
             temperature: request.temperature,
             top_p: 0.95,
             top_k: 40,
@@ -103,22 +123,28 @@ impl DracarysInference for LlamaServer {
             max_tokens: request.max_tokens,
         };
 
-        let response: ChatResponse = self
+        let response = self
             .client
             .post(format!("{}/v1/chat/completions", self.url))
             .json(&body)
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
+        let response: ChatResponse = check(response).await?.json().await?;
 
         let Some(choice) = response.choices.into_iter().next() else {
             bail!("no response from model");
         };
 
+        let calls = choice.message.tool_calls.unwrap_or_default();
+        if tools_offered && !calls.is_empty() {
+            return Ok(Message {
+                tool_calls: calls,
+                ..Message::new("assistant", choice.message.content.unwrap_or_default())
+            });
+        }
+
         match choice.message.content {
-            Some(text) if !text.trim().is_empty() => Ok(text),
+            Some(text) if !text.trim().is_empty() => Ok(Message::new("assistant", text)),
             _ if choice.finish_reason.as_deref() == Some("length") => {
                 bail!("the model ran out of tokens before answering")
             }

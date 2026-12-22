@@ -93,6 +93,7 @@ credentials/
 # local runtime data
 
 /memory/
+/workspace/
 
 dracarys/memory/*
 dracarys/cache/
