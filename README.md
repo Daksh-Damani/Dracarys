@@ -21,6 +21,14 @@ This project is still very much a work in progress.
 
 
 
+# Get the llama.cpp source
+
+llama.cpp is a git submodule. After cloning, run:
+
+```powershell
+git submodule update --init
+```
+
 # Build llama.cpp with CUDA
 
 Open a PowerShell terminal and go to the llama.cpp directory:
@@ -161,19 +169,19 @@ Closes Dracarys.
 /clear
 ```
 
-Clears the current conversation.
+Clears the current conversation, including the saved copy. Remembered facts are kept.
 
 ```text
 /memory
 ```
 
-Shows saved conversation memory.
+Shows the facts saved with `/remember`.
 
 ```text
 /forget
 ```
 
-Clears persistent memory.
+Clears all remembered facts and the saved conversation.
 
 ```text
 /remember <text>
